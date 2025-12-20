@@ -1,10 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -15,362 +14,555 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/appnet-org/arpc/pkg/logging"
-	"github.com/appnet-org/proxy-h2/element"
+	"github.com/appnet-org/proxy-grpc/element"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
+	"go.uber.org/zap/zapcore"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	// DefaultBufferSize is the size of the buffer used for reading data
 	DefaultBufferSize = 4096
-	// HTTP2Preface is the HTTP/2 connection preface
-	HTTP2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 )
+
+// LoggingConfig holds logging configuration
+type LoggingConfig struct {
+	Level  string
+	Format string
+}
+
+var logger *zap.Logger
+
+// InitLogging initializes the logger
+func InitLogging(config *LoggingConfig) error {
+	var zapConfig zap.Config
+	if config.Format == "json" {
+		zapConfig = zap.NewProductionConfig()
+	} else {
+		zapConfig = zap.NewDevelopmentConfig()
+	}
+
+	// Set log level
+	switch config.Level {
+	case "debug":
+		zapConfig.Level = zap.NewAtomicLevelAt(zapcore.DebugLevel)
+	case "info":
+		zapConfig.Level = zap.NewAtomicLevelAt(zapcore.InfoLevel)
+	case "warn":
+		zapConfig.Level = zap.NewAtomicLevelAt(zapcore.WarnLevel)
+	case "error":
+		zapConfig.Level = zap.NewAtomicLevelAt(zapcore.ErrorLevel)
+	default:
+		zapConfig.Level = zap.NewAtomicLevelAt(zapcore.DebugLevel)
+	}
+
+	var err error
+	logger, err = zapConfig.Build(zap.AddCallerSkip(1))
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// Debug logs a debug message
+func Debug(msg string, fields ...zap.Field) {
+	if logger != nil {
+		logger.Debug(msg, fields...)
+	}
+}
+
+// Info logs an info message
+func Info(msg string, fields ...zap.Field) {
+	if logger != nil {
+		logger.Info(msg, fields...)
+	}
+}
+
+// Warn logs a warning message
+func Warn(msg string, fields ...zap.Field) {
+	if logger != nil {
+		logger.Warn(msg, fields...)
+	}
+}
+
+// Error logs an error message
+func Error(msg string, fields ...zap.Field) {
+	if logger != nil {
+		logger.Error(msg, fields...)
+	}
+}
+
+// Fatal logs a fatal message and exits
+func Fatal(msg string, fields ...zap.Field) {
+	if logger != nil {
+		logger.Fatal(msg, fields...)
+	} else {
+		panic(fmt.Sprintf("%s: %v", msg, fields))
+	}
+}
+
+// GRPCFrame represents a gRPC frame
+type GRPCFrame struct {
+	Compressed  bool
+	Length      uint32
+	Data        []byte
+	PacketCount int // Number of TCP packets needed to receive this frame
+}
+
+// GRPCFrameReader reads gRPC frames from a connection
+type GRPCFrameReader struct {
+	conn                net.Conn
+	buf                 []byte
+	isHTTP2             bool
+	http2PrefaceSkipped bool
+}
+
+// NewGRPCFrameReader creates a new GRPC frame reader
+func NewGRPCFrameReader(conn net.Conn) *GRPCFrameReader {
+	return &GRPCFrameReader{
+		conn: conn,
+		buf:  make([]byte, 0, DefaultBufferSize),
+	}
+}
+
+// IsHTTP2 returns true if the connection is using HTTP/2 framing
+func (r *GRPCFrameReader) IsHTTP2() bool {
+	return r.isHTTP2
+}
+
+// ReadFrame reads a complete gRPC frame
+// Returns the frame and the number of TCP reads (packets) needed to receive it
+// Handles both raw gRPC frames and gRPC over HTTP/2
+func (r *GRPCFrameReader) ReadFrame() (*GRPCFrame, error) {
+	// If we haven't determined the protocol yet, peek at the first bytes
+	if !r.isHTTP2 && !r.http2PrefaceSkipped {
+		// Peek at first 5 bytes to detect HTTP/2 connection preface
+		peekBuf := make([]byte, 5)
+		n, err := r.conn.Read(peekBuf)
+		if err != nil {
+			if err == io.EOF {
+				return nil, io.EOF
+			}
+			return nil, err
+		}
+		if n < 5 {
+			// Not enough data, put it back in buffer and try raw gRPC
+			r.buf = append(r.buf, peekBuf[:n]...)
+		} else {
+			// Check if this is HTTP/2 connection preface: "PRI *" = 0x505249202a
+			if peekBuf[0] == 0x50 && peekBuf[1] == 0x52 && peekBuf[2] == 0x49 && peekBuf[3] == 0x20 && peekBuf[4] == 0x2a {
+				r.isHTTP2 = true
+				Info("Detected HTTP/2 connection preface, switching to HTTP/2 frame parsing",
+					zap.String("conn", r.conn.RemoteAddr().String()))
+				// Read and discard the full HTTP/2 connection preface (24 bytes total)
+				// We already read 5 bytes, need 19 more
+				prefaceRemaining := make([]byte, 19)
+				offset := 0
+				for offset < 19 {
+					read, err := r.conn.Read(prefaceRemaining[offset:])
+					if err != nil {
+						return nil, fmt.Errorf("failed to read HTTP/2 connection preface: %w", err)
+					}
+					offset += read
+				}
+				r.http2PrefaceSkipped = true
+				Debug("Skipped HTTP/2 connection preface",
+					zap.String("conn", r.conn.RemoteAddr().String()))
+			} else {
+				// Not HTTP/2, treat as raw gRPC frame
+				r.buf = append(r.buf, peekBuf...)
+			}
+		}
+	}
+
+	// If we have buffered data, use it first
+	if len(r.buf) > 0 {
+		// Handle raw gRPC frame from buffer
+		return r.readRawGRPCFrame()
+	}
+
+	if r.isHTTP2 {
+		return r.readHTTP2Frame()
+	}
+
+	return r.readRawGRPCFrame()
+}
+
+// readHTTP2Frame reads an HTTP/2 frame and extracts gRPC data from DATA frames
+func (r *GRPCFrameReader) readHTTP2Frame() (*GRPCFrame, error) {
+	packetCount := 0
+
+	for {
+		// Read HTTP/2 frame header (9 bytes)
+		// Format: Length (24 bits) + Type (8 bits) + Flags (8 bits) + Stream ID (31 bits)
+		h2Header := make([]byte, 9)
+		headerOffset := 0
+		for headerOffset < 9 {
+			n, err := r.conn.Read(h2Header[headerOffset:])
+			packetCount++
+			if err != nil {
+				if err == io.EOF {
+					return nil, io.EOF
+				}
+				return nil, err
+			}
+			if n == 0 {
+				return nil, io.EOF
+			}
+			headerOffset += n
+		}
+
+		// Parse HTTP/2 frame header
+		length := uint32(h2Header[0])<<16 | uint32(h2Header[1])<<8 | uint32(h2Header[2])
+		frameType := h2Header[3]
+		flags := h2Header[4]
+		streamID := uint32(h2Header[5])<<24 | uint32(h2Header[6])<<16 | uint32(h2Header[7])<<8 | uint32(h2Header[8])
+		streamID &= 0x7FFFFFFF // Clear R bit
+
+		Debug("Read HTTP/2 frame header",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Uint8("type", frameType),
+			zap.Uint8("flags", flags),
+			zap.Uint32("streamID", streamID),
+			zap.Uint32("length", length))
+
+		// Read frame payload
+		var payload []byte
+		if length > 0 {
+			payload = make([]byte, length)
+			payloadOffset := 0
+			for payloadOffset < int(length) {
+				n, err := r.conn.Read(payload[payloadOffset:])
+				packetCount++
+				if err != nil {
+					if err == io.EOF {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return nil, err
+				}
+				if n == 0 {
+					return nil, io.EOF
+				}
+				payloadOffset += n
+			}
+		}
+
+		// Type 0 = DATA frame (contains gRPC payload)
+		if frameType == 0 {
+			// DATA frame contains gRPC message
+			// gRPC payload format: 1 byte compression flag + 4 bytes length + data
+			if len(payload) < 5 {
+				return nil, fmt.Errorf("HTTP/2 DATA frame too small for gRPC payload: %d bytes", len(payload))
+			}
+
+			compressed := (payload[0] & 0x01) != 0
+			grpcLength := binary.BigEndian.Uint32(payload[1:5])
+
+			if len(payload) < 5+int(grpcLength) {
+				return nil, fmt.Errorf("HTTP/2 DATA frame incomplete: expected %d bytes, got %d", 5+int(grpcLength), len(payload))
+			}
+
+			grpcData := payload[5 : 5+grpcLength]
+
+			Info("Extracted gRPC message from HTTP/2 DATA frame",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("streamID", streamID),
+				zap.Bool("compressed", compressed),
+				zap.Uint32("grpcLength", grpcLength),
+				zap.Int("dataSize", len(grpcData)),
+				zap.Int("packetCount", packetCount))
+
+			return &GRPCFrame{
+				Compressed:  compressed,
+				Length:      grpcLength,
+				Data:        grpcData,
+				PacketCount: packetCount,
+			}, nil
+		}
+
+		// Skip non-DATA frames (SETTINGS, WINDOW_UPDATE, etc.)
+		Debug("Skipping HTTP/2 frame (not DATA)",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Uint8("type", frameType),
+			zap.Uint32("streamID", streamID),
+			zap.Uint32("length", length))
+	}
+}
+
+// readRawGRPCFrame reads a raw gRPC frame (5-byte header format)
+func (r *GRPCFrameReader) readRawGRPCFrame() (*GRPCFrame, error) {
+	packetCount := 0
+
+	Debug("Reading raw gRPC frame",
+		zap.String("conn", r.conn.RemoteAddr().String()))
+
+	// Read frame header (5 bytes: 1 byte compression flag + 4 bytes length)
+	header := make([]byte, 5)
+	headerOffset := 0
+
+	// Use buffered data if available
+	if len(r.buf) > 0 {
+		copyLen := len(r.buf)
+		if copyLen > 5 {
+			copyLen = 5
+		}
+		copy(header[:copyLen], r.buf[:copyLen])
+		headerOffset = copyLen
+		r.buf = r.buf[copyLen:]
+	}
+
+	for headerOffset < 5 {
+		Debug("Reading frame header bytes",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Int("headerOffset", headerOffset),
+			zap.Int("remaining", 5-headerOffset),
+			zap.Int("packetCount", packetCount+1))
+
+		n, err := r.conn.Read(header[headerOffset:])
+		packetCount++
+		if err != nil {
+			Error("Error reading frame header",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("headerOffset", headerOffset),
+				zap.Int("bytesRead", n),
+				zap.Int("packetCount", packetCount),
+				zap.Error(err))
+			return nil, err
+		}
+		if n == 0 {
+			Debug("EOF while reading frame header",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("headerOffset", headerOffset),
+				zap.Int("packetCount", packetCount))
+			return nil, io.EOF
+		}
+		headerOffset += n
+
+		Debug("Read frame header bytes",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Int("bytesRead", n),
+			zap.Int("headerOffset", headerOffset),
+			zap.Int("packetCount", packetCount))
+	}
+
+	compressed := (header[0] & 0x01) != 0
+	length := binary.BigEndian.Uint32(header[1:5])
+
+	Info("Read raw gRPC frame header",
+		zap.String("conn", r.conn.RemoteAddr().String()),
+		zap.Bool("compressed", compressed),
+		zap.Uint32("payloadLength", length),
+		zap.Int("headerBytes", 5),
+		zap.Int("packetCount", packetCount),
+		zap.String("headerHex", fmt.Sprintf("%x", header)))
+
+	// Validate length (sanity check - if it's unreasonably large, might be HTTP/2)
+	if length > 100*1024*1024 { // 100MB
+		return nil, fmt.Errorf("suspiciously large frame length (%d bytes), possible HTTP/2 misdetection. Header: %x", length, header)
+	}
+
+	// Read frame payload
+	data := make([]byte, length)
+	if length > 0 {
+		Debug("Starting to read frame payload",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Uint32("payloadLength", length))
+
+		dataOffset := 0
+		for dataOffset < int(length) {
+			remaining := int(length) - dataOffset
+			Debug("Reading frame payload bytes",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("dataOffset", dataOffset),
+				zap.Int("remaining", remaining),
+				zap.Uint32("totalLength", length),
+				zap.Int("packetCount", packetCount+1))
+
+			n, err := r.conn.Read(data[dataOffset:])
+			packetCount++
+			if err != nil {
+				if err == io.EOF && dataOffset < int(length) {
+					Warn("Unexpected EOF while reading frame payload",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.Int("dataOffset", dataOffset),
+						zap.Uint32("expectedLength", length),
+						zap.Int("bytesRead", dataOffset),
+						zap.Int("packetCount", packetCount),
+						zap.Error(err))
+					return nil, io.ErrUnexpectedEOF
+				}
+				Error("Error reading frame payload",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Int("dataOffset", dataOffset),
+					zap.Uint32("expectedLength", length),
+					zap.Int("bytesRead", dataOffset),
+					zap.Int("packetCount", packetCount),
+					zap.Error(err))
+				return nil, err
+			}
+			if n == 0 {
+				Debug("EOF while reading frame payload",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Int("dataOffset", dataOffset),
+					zap.Uint32("expectedLength", length),
+					zap.Int("packetCount", packetCount))
+				return nil, io.EOF
+			}
+			dataOffset += n
+
+			Debug("Read frame payload bytes",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("bytesRead", n),
+				zap.Int("dataOffset", dataOffset),
+				zap.Uint32("expectedLength", length),
+				zap.Int("remaining", int(length)-dataOffset),
+				zap.Int("packetCount", packetCount))
+		}
+
+		Info("Completed reading frame payload",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Uint32("payloadLength", length),
+			zap.Int("totalBytesRead", len(data)),
+			zap.Int("packetCount", packetCount))
+	} else {
+		Debug("Frame has zero-length payload, skipping payload read",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Int("packetCount", packetCount))
+	}
+
+	frame := &GRPCFrame{
+		Compressed:  compressed,
+		Length:      length,
+		Data:        data,
+		PacketCount: packetCount,
+	}
+
+	Info("Successfully read complete raw gRPC frame",
+		zap.String("conn", r.conn.RemoteAddr().String()),
+		zap.Bool("compressed", frame.Compressed),
+		zap.Uint32("length", frame.Length),
+		zap.Int("dataSize", len(frame.Data)),
+		zap.Int("packetCount", frame.PacketCount))
+
+	return frame, nil
+}
+
+// WriteFrame writes a gRPC frame to a connection
+// If isHTTP2 is true, writes HTTP/2 DATA frames instead of raw gRPC frames
+func WriteFrame(conn net.Conn, frame *GRPCFrame, isHTTP2 bool, http2PrefaceWritten *bool) error {
+	if isHTTP2 {
+		return writeHTTP2Frame(conn, frame, http2PrefaceWritten)
+	}
+	return writeRawGRPCFrame(conn, frame)
+}
+
+// writeHTTP2Frame writes a gRPC frame as an HTTP/2 DATA frame
+func writeHTTP2Frame(conn net.Conn, frame *GRPCFrame, http2PrefaceWritten *bool) error {
+	// Write HTTP/2 connection preface on first write (if we're the client side)
+	// Note: In a proxy, we typically don't write the preface as it's already been sent
+	// But we track it to avoid writing it multiple times
+	if !*http2PrefaceWritten {
+		// For now, we assume the preface was already sent by the original connection
+		// In a real implementation, you might need to handle this based on connection direction
+		*http2PrefaceWritten = true
+	}
+
+	// Build gRPC payload: 1 byte compression flag + 4 bytes length + data
+	grpcPayloadLen := 5 + len(frame.Data)
+	grpcPayload := make([]byte, grpcPayloadLen)
+	if frame.Compressed {
+		grpcPayload[0] = 0x01
+	} else {
+		grpcPayload[0] = 0x00
+	}
+	binary.BigEndian.PutUint32(grpcPayload[1:5], uint32(len(frame.Data)))
+	copy(grpcPayload[5:], frame.Data)
+
+	// HTTP/2 DATA frame format:
+	// - Length (24 bits, 3 bytes): length of payload
+	// - Type (8 bits, 1 byte): 0 = DATA
+	// - Flags (8 bits, 1 byte): END_STREAM (0x01) if this is the last frame
+	// - Stream ID (31 bits, 4 bytes): stream identifier (R bit cleared)
+	// - Payload: the actual data
+
+	// For simplicity, we use stream ID 1 and no END_STREAM flag
+	// In a real implementation, you'd need to track stream IDs properly
+	streamID := uint32(1)
+	flags := uint8(0) // No flags set
+
+	h2Header := make([]byte, 9)
+	// Length (24 bits, big-endian)
+	h2Header[0] = byte(grpcPayloadLen >> 16)
+	h2Header[1] = byte(grpcPayloadLen >> 8)
+	h2Header[2] = byte(grpcPayloadLen)
+	// Type: DATA = 0
+	h2Header[3] = 0
+	// Flags
+	h2Header[4] = flags
+	// Stream ID (31 bits, big-endian, R bit = 0)
+	h2Header[5] = byte(streamID >> 24)
+	h2Header[6] = byte(streamID >> 16)
+	h2Header[7] = byte(streamID >> 8)
+	h2Header[8] = byte(streamID)
+
+	// Write HTTP/2 frame header
+	if _, err := conn.Write(h2Header); err != nil {
+		return fmt.Errorf("failed to write HTTP/2 frame header: %w", err)
+	}
+
+	// Write HTTP/2 frame payload (gRPC payload)
+	if len(grpcPayload) > 0 {
+		if _, err := conn.Write(grpcPayload); err != nil {
+			return fmt.Errorf("failed to write HTTP/2 frame payload: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// writeRawGRPCFrame writes a raw gRPC frame (5-byte header format)
+func writeRawGRPCFrame(conn net.Conn, frame *GRPCFrame) error {
+	// Write frame header (5 bytes)
+	header := make([]byte, 5)
+	if frame.Compressed {
+		header[0] = 0x01
+	} else {
+		header[0] = 0x00
+	}
+	binary.BigEndian.PutUint32(header[1:5], frame.Length)
+
+	// Write header
+	if _, err := conn.Write(header); err != nil {
+		return err
+	}
+
+	// Write payload
+	if len(frame.Data) > 0 {
+		if _, err := conn.Write(frame.Data); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
 
 // ProxyState manages the state of the TCP proxy
 type ProxyState struct {
-	elementChain   *element.RPCElementChain
-	bufferManager  *StreamBufferManager
-	headerManager  *HeaderManager
-	payloadManager *StreamPayloadManager
+	elementChain *element.RPCElementChain
 	// Target server address for proxying (optional, can be configured via env)
 	// Used only if SO_ORIGINAL_DST is unavailable
 	targetAddr string
+	// Connection counter for unique IDs
+	connCounter uint64
+	connMu      sync.Mutex
 }
 
 // Config holds the proxy configuration
 type Config struct {
 	Ports      []int
 	TargetAddr string
-}
-
-// StreamBufferKey uniquely identifies a stream buffer
-// Uses the connection pointer (memory address) and stream ID
-type StreamBufferKey struct {
-	Conn     net.Conn // Connection pointer acts as unique identifier
-	StreamID uint32
-}
-
-// StreamBufferManager manages per-stream byte buffers for deferred frame writing
-type StreamBufferManager struct {
-	buffers map[StreamBufferKey]*bytes.Buffer
-	mu      sync.RWMutex
-}
-
-// StreamPayloadManager manages per-stream payload accumulation for element chain processing
-type StreamPayloadManager struct {
-	payloads map[StreamBufferKey][]byte // Accumulated payload per stream
-	mu       sync.RWMutex
-}
-
-// NewStreamPayloadManager creates a new StreamPayloadManager
-func NewStreamPayloadManager() *StreamPayloadManager {
-	return &StreamPayloadManager{
-		payloads: make(map[StreamBufferKey][]byte),
-	}
-}
-
-// AppendPayload appends data to the payload for a stream
-func (m *StreamPayloadManager) AppendPayload(conn net.Conn, streamID uint32, data []byte) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.payloads[key] = append(m.payloads[key], data...)
-}
-
-// GetPayload returns the accumulated payload for a stream
-func (m *StreamPayloadManager) GetPayload(conn net.Conn, streamID uint32) ([]byte, bool) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	payload, exists := m.payloads[key]
-	if !exists {
-		return nil, false
-	}
-	// Return a copy
-	payloadCopy := make([]byte, len(payload))
-	copy(payloadCopy, payload)
-	return payloadCopy, true
-}
-
-// SetPayload sets the payload for a stream (used after element chain processing)
-func (m *StreamPayloadManager) SetPayload(conn net.Conn, streamID uint32, payload []byte) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	payloadCopy := make([]byte, len(payload))
-	copy(payloadCopy, payload)
-	m.payloads[key] = payloadCopy
-}
-
-// RemovePayload removes the payload for a stream
-func (m *StreamPayloadManager) RemovePayload(conn net.Conn, streamID uint32) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.payloads, key)
-}
-
-// Headers represents HTTP/2 headers as a map from header name to values
-// Header names are stored in lowercase (HTTP/2 requirement)
-type Headers map[string][]string
-
-// HeaderInfo stores decoded headers for a stream along with metadata
-type HeaderInfo struct {
-	Headers    Headers
-	IsRequest  bool
-	IsComplete bool // true when EndHeaders is set
-}
-
-// decoderKey identifies an HPACK decoder for a given connection direction.
-// HTTP/2 HPACK uses independent compression tables per direction (headers
-// sent by client vs headers sent by server), so we must not share a single
-// decoder across both request and response directions.
-type decoderKey struct {
-	Conn      net.Conn
-	IsRequest bool
-}
-
-// HeaderManager manages per-stream decoded headers
-type HeaderManager struct {
-	headers  map[StreamBufferKey]*HeaderInfo
-	decoders map[decoderKey]*hpack.Decoder // HPACK decoder per connection *and* direction
-	mu       sync.RWMutex
-}
-
-// NewHeaderManager creates a new HeaderManager
-func NewHeaderManager() *HeaderManager {
-	return &HeaderManager{
-		headers:  make(map[StreamBufferKey]*HeaderInfo),
-		decoders: make(map[decoderKey]*hpack.Decoder),
-	}
-}
-
-// DecodeAndStoreHeaders decodes HPACK-encoded headers and stores them for a stream
-func (m *HeaderManager) DecodeAndStoreHeaders(conn net.Conn, streamID uint32, blockFragment []byte, endHeaders bool, isRequest bool) error {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.Lock()
-	// Get or create header info for this stream
-	if _, exists := m.headers[key]; !exists {
-		m.headers[key] = &HeaderInfo{
-			Headers:    make(Headers),
-			IsRequest:  isRequest,
-			IsComplete: false,
-		}
-	}
-	// Get decoder for this connection and direction (must hold lock)
-	decoder := m.getDecoderUnsafe(conn, isRequest)
-	m.mu.Unlock()
-
-	// Set the emit function to capture decoded header fields for this specific stream
-	// Capture key in closure so callback knows which stream these headers belong to
-	decoder.SetEmitFunc(func(f hpack.HeaderField) {
-		// Store header (HTTP/2 header names must be lowercase)
-		headerName := strings.ToLower(f.Name)
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if info, exists := m.headers[key]; exists {
-			info.Headers[headerName] = append(info.Headers[headerName], f.Value)
-		}
-	})
-
-	// Decode the header block fragment
-	// HPACK decoder expects to receive fragments and accumulates them until EndHeaders
-	_, err := decoder.Write(blockFragment)
-	if err != nil {
-		return fmt.Errorf("failed to decode HPACK block fragment: %w", err)
-	}
-
-	// Mark as complete when EndHeaders flag is set
-	if endHeaders {
-		m.mu.Lock()
-		if info, exists := m.headers[key]; exists {
-			info.IsComplete = true
-		}
-		m.mu.Unlock()
-	}
-
-	return nil
-}
-
-// getDecoderUnsafe returns or creates an HPACK decoder for a connection
-// Must be called while holding m.mu lock
-func (m *HeaderManager) getDecoderUnsafe(conn net.Conn, isRequest bool) *hpack.Decoder {
-	key := decoderKey{Conn: conn, IsRequest: isRequest}
-	if decoder, exists := m.decoders[key]; exists {
-		return decoder
-	}
-
-	// Create decoder with a no-op callback (we'll set it per-stream in DecodeAndStoreHeaders)
-	decoder := hpack.NewDecoder(4096, func(hpack.HeaderField) {}) // 4096 is the default dynamic table size
-	m.decoders[key] = decoder
-	return decoder
-}
-
-// GetHeaders returns the decoded headers for a stream
-func (m *HeaderManager) GetHeaders(conn net.Conn, streamID uint32) (Headers, bool) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	info, exists := m.headers[key]
-	if !exists {
-		return nil, false
-	}
-
-	// Return a copy to prevent external modification
-	headersCopy := make(Headers)
-	for k, v := range info.Headers {
-		headersCopy[k] = make([]string, len(v))
-		copy(headersCopy[k], v)
-	}
-
-	return headersCopy, true
-}
-
-// GetHeaderInfo returns the full header info for a stream
-func (m *HeaderManager) GetHeaderInfo(conn net.Conn, streamID uint32) (*HeaderInfo, bool) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	info, exists := m.headers[key]
-	if !exists {
-		return nil, false
-	}
-
-	// Return a copy
-	infoCopy := &HeaderInfo{
-		Headers:    make(Headers),
-		IsRequest:  info.IsRequest,
-		IsComplete: info.IsComplete,
-	}
-	for k, v := range info.Headers {
-		infoCopy.Headers[k] = make([]string, len(v))
-		copy(infoCopy.Headers[k], v)
-	}
-
-	return infoCopy, true
-}
-
-// RemoveHeaders removes stored headers for a stream
-func (m *HeaderManager) RemoveHeaders(conn net.Conn, streamID uint32) {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	delete(m.headers, key)
-}
-
-// RemoveAllForConnection removes all headers and decoder for a connection
-func (m *HeaderManager) RemoveAllForConnection(conn net.Conn) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Remove all headers for this connection
-	var keysToDelete []StreamBufferKey
-	for key := range m.headers {
-		if key.Conn == conn {
-			keysToDelete = append(keysToDelete, key)
-		}
-	}
-	for _, key := range keysToDelete {
-		delete(m.headers, key)
-	}
-
-	// Remove decoders for this connection (both directions)
-	var decoderKeysToDelete []decoderKey
-	for key := range m.decoders {
-		if key.Conn == conn {
-			decoderKeysToDelete = append(decoderKeysToDelete, key)
-		}
-	}
-	for _, dk := range decoderKeysToDelete {
-		delete(m.decoders, dk)
-	}
-}
-
-// NewStreamBufferManager creates a new StreamBufferManager
-func NewStreamBufferManager() *StreamBufferManager {
-	return &StreamBufferManager{
-		buffers: make(map[StreamBufferKey]*bytes.Buffer),
-	}
-}
-
-// GetOrCreateBuffer returns the buffer for a stream, creating it if it doesn't exist
-func (m *StreamBufferManager) GetOrCreateBuffer(conn net.Conn, streamID uint32) *bytes.Buffer {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if buf, exists := m.buffers[key]; exists {
-		return buf
-	}
-
-	buf := new(bytes.Buffer)
-	m.buffers[key] = buf
-	return buf
-}
-
-// FlushAndRemove flushes the buffer to the writer and removes it from the map
-func (m *StreamBufferManager) FlushAndRemove(conn net.Conn, streamID uint32, w io.Writer) error {
-	key := StreamBufferKey{Conn: conn, StreamID: streamID}
-
-	m.mu.Lock()
-	buf, exists := m.buffers[key]
-	if !exists {
-		m.mu.Unlock()
-		return nil // No buffer to flush
-	}
-	delete(m.buffers, key)
-	m.mu.Unlock()
-
-	// Write the buffered data to the connection
-	if buf.Len() > 0 {
-		_, err := w.Write(buf.Bytes())
-		return err
-	}
-	return nil
-}
-
-// FlushAllForConnection flushes all buffered streams for a connection
-// Used when connection is shutting down (e.g., GOAWAY received)
-func (m *StreamBufferManager) FlushAllForConnection(conn net.Conn, w io.Writer) error {
-	m.mu.Lock()
-	// Collect all buffers for this connection
-	var toFlush []*bytes.Buffer
-	var keysToDelete []StreamBufferKey
-
-	for key, buf := range m.buffers {
-		if key.Conn == conn {
-			toFlush = append(toFlush, buf)
-			keysToDelete = append(keysToDelete, key)
-		}
-	}
-
-	// Remove from map
-	for _, key := range keysToDelete {
-		delete(m.buffers, key)
-	}
-	m.mu.Unlock()
-
-	// Write all buffered data
-	for _, buf := range toFlush {
-		if buf.Len() > 0 {
-			if _, err := w.Write(buf.Bytes()); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	// Buffering Configuration
+	BufferingEnabled bool
 }
 
 // DefaultConfig returns the default proxy configuration
@@ -396,7 +588,7 @@ func getOriginalDestination(conn net.Conn) (string, bool) {
 
 	file, err := tcpConn.File()
 	if err != nil {
-		logging.Debug("Failed to get file from connection", zap.Error(err))
+		Debug("Failed to get file from connection", zap.Error(err))
 		return "", false
 	}
 	defer file.Close()
@@ -419,7 +611,7 @@ func getOriginalDestinationIPv4(fd uintptr) (string, bool) {
 	// This socket option is set by iptables REDIRECT target
 	err := getSockopt(int(fd), syscall.IPPROTO_IP, unix.SO_ORIGINAL_DST, unsafe.Pointer(&sockaddr[0]), &size)
 	if err != nil {
-		logging.Debug("Failed to get SO_ORIGINAL_DST", zap.Error(err))
+		Debug("Failed to get SO_ORIGINAL_DST", zap.Error(err))
 		return "", false
 	}
 
@@ -457,7 +649,7 @@ func getSockopt(s, level, name int, val unsafe.Pointer, vallen *uint32) (err err
 }
 
 // getLoggingConfig reads logging configuration from environment variables with defaults
-func getLoggingConfig() *logging.Config {
+func getLoggingConfig() *LoggingConfig {
 	level := os.Getenv("LOG_LEVEL")
 	if level == "" {
 		level = "debug"
@@ -468,41 +660,63 @@ func getLoggingConfig() *logging.Config {
 		format = "console"
 	}
 
-	return &logging.Config{
+	return &LoggingConfig{
 		Level:  level,
 		Format: format,
 	}
 }
 
+// getNextConnectionID generates a unique connection ID
+func (s *ProxyState) getNextConnectionID() string {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.connCounter++
+	return fmt.Sprintf("conn-%d", s.connCounter)
+}
+
 func main() {
+	var (
+		bufferingEnabled = flag.Bool("buffering", false, "Enable buffering mode (buffer packets until complete gRPC message)")
+	)
+	flag.Parse()
+
 	// Initialize logging
-	err := logging.Init(getLoggingConfig())
+	err := InitLogging(getLoggingConfig())
 	if err != nil {
 		panic(fmt.Sprintf("Failed to initialize logging: %v", err))
 	}
 
-	logging.Info("Starting bidirectional TCP proxy for gRPC on :15002 and :15006...")
-
-	// Create element chain with logging
-	elementChain := element.NewRPCElementChain(
-	// element.NewLoggingElement(true), // Enable verbose logging
-	)
-
-	config := DefaultConfig()
-
-	state := &ProxyState{
-		elementChain:   elementChain,
-		bufferManager:  NewStreamBufferManager(),
-		headerManager:  NewHeaderManager(),
-		payloadManager: NewStreamPayloadManager(),
-		targetAddr:     config.TargetAddr,
+	// 2. Populate Config
+	config := &Config{
+		Ports:            []int{15002, 15006},
+		TargetAddr:       os.Getenv("TARGET_ADDR"),
+		BufferingEnabled: *bufferingEnabled,
 	}
 
-	logging.Info("Proxy target configured", zap.String("target", state.targetAddr))
+	if config.BufferingEnabled {
+		Info("Buffering Mode ENABLED (Wait for complete gRPC message)")
+	} else {
+		Info("Buffering Mode DISABLED (Streaming)")
+	}
+
+	Info("Starting bidirectional gRPC proxy on :15002 and :15006...")
+
+	// Create element chain
+	elementChain := element.NewRPCElementChain(
+	// element.NewLoggingElement(true), // Enable verbose logging if needed
+	)
+
+	state := &ProxyState{
+		elementChain: elementChain,
+		targetAddr:   config.TargetAddr,
+		connCounter:  0,
+	}
+
+	Info("Proxy target configured", zap.String("target", state.targetAddr))
 
 	// Start proxy servers
 	if err := startProxyServers(config, state); err != nil {
-		logging.Fatal("Failed to start proxy servers", zap.Error(err))
+		Fatal("Failed to start proxy servers", zap.Error(err))
 	}
 
 	// Wait for shutdown signal
@@ -518,7 +732,7 @@ func startProxyServers(config *Config, state *ProxyState) error {
 		wg.Add(1)
 		go func(p int) {
 			defer wg.Done()
-			if err := runProxyServer(p, state); err != nil {
+			if err := runProxyServer(p, state, config); err != nil {
 				errCh <- fmt.Errorf("proxy server on port %d failed: %w", p, err)
 			}
 		}(port)
@@ -538,166 +752,95 @@ func startProxyServers(config *Config, state *ProxyState) error {
 }
 
 // runProxyServer runs a single TCP proxy server on the specified port
-func runProxyServer(port int, state *ProxyState) error {
+func runProxyServer(port int, state *ProxyState, config *Config) error {
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return fmt.Errorf("failed to listen on TCP port %d: %w", port, err)
 	}
 	defer listener.Close()
 
-	logging.Info("Listening on TCP port", zap.Int("port", port))
+	Info("Listening on TCP port", zap.Int("port", port))
 
 	for {
 		clientConn, err := listener.Accept()
 		if err != nil {
-			logging.Error("Accept error", zap.Int("port", port), zap.Error(err))
+			Error("Accept error", zap.Int("port", port), zap.Error(err))
 			continue
 		}
 
-		go handleConnection(clientConn, state)
+		go handleConnection(clientConn, state, config)
 	}
 }
 
-// handleConnection processes a TCP connection and intercepts gRPC traffic
-func handleConnection(clientConn net.Conn, state *ProxyState) {
+// handleConnection processes a TCP connection and forwards traffic
+func handleConnection(clientConn net.Conn, state *ProxyState, config *Config) {
 	defer clientConn.Close()
 
-	// Peek at the first bytes to detect HTTP/2
-	peekBytes := make([]byte, len(HTTP2Preface))
-	n, err := clientConn.Read(peekBytes)
-	if err != nil && err != io.EOF {
-		logging.Error("Error reading connection preface", zap.Error(err))
-		return
-	}
+	connID := state.getNextConnectionID()
+	Info("New TCP connection",
+		zap.String("connID", connID),
+		zap.String("clientAddr", clientConn.RemoteAddr().String()),
+		zap.String("localAddr", clientConn.LocalAddr().String()))
 
-	// Check if this is an HTTP/2 connection
-	// HTTP/2 preface starts with "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-	if n > 0 {
-		prefaceStr := string(peekBytes[:n])
-		if prefaceStr != HTTP2Preface && !(n >= 3 && prefaceStr[:3] == "PRI") {
-			return
-		}
-	}
-
-	handleHTTP2Connection(clientConn, peekBytes[:n], state)
-}
-
-// handleHTTP2Connection handles HTTP/2 connections for gRPC interception
-func handleHTTP2Connection(clientConn net.Conn, preface []byte, state *ProxyState) {
-	ctx := context.Background()
-	_ = preface // Preface already consumed
-
-	logging.Debug("New HTTP/2 connection",
-		zap.String("clientAddr", clientConn.RemoteAddr().String()))
-
-	// Get the original destination from iptables interception
+	// 1. Get Original Destination (Always done on raw connection)
 	targetAddr := state.targetAddr
 	if origDst, ok := getOriginalDestination(clientConn); ok {
 		targetAddr = origDst
-		logging.Debug("Using iptables original destination", zap.String("original_dst", origDst))
+		Info("Using iptables original destination",
+			zap.String("connID", connID),
+			zap.String("original_dst", origDst),
+			zap.String("clientAddr", clientConn.RemoteAddr().String()))
 	} else if targetAddr == "" {
-		logging.Error("No target address available (neither SO_ORIGINAL_DST nor TARGET_ADDR)")
+		Error("No target address available (neither SO_ORIGINAL_DST nor TARGET_ADDR)",
+			zap.String("connID", connID))
 		return
 	}
 
-	// Connect to target server
-	logging.Info("Creating TCP connection to target server",
-		zap.String("target", targetAddr),
-		zap.String("clientAddr", clientConn.RemoteAddr().String()),
-		zap.String("connectionID", fmt.Sprintf("%p", clientConn)))
-	targetConn, err := net.Dial("tcp", targetAddr)
+	// Connect to target (Blind Forwarding - Forward Raw Bytes)
+	var err error
+	outboundConn, err := net.Dial("tcp", targetAddr)
 	if err != nil {
-		logging.Error("Failed to connect to target", zap.String("target", targetAddr), zap.Error(err))
-		return
-	}
-	logging.Info("TCP connection to target established",
-		zap.String("target", targetAddr),
-		zap.String("targetConnLocal", targetConn.LocalAddr().String()),
-		zap.String("targetConnRemote", targetConn.RemoteAddr().String()),
-		zap.String("clientAddr", clientConn.RemoteAddr().String()),
-		zap.String("connectionID", fmt.Sprintf("%p", clientConn)))
-	defer func() {
-		logging.Info("Closing TCP connection to target",
-			zap.String("target", targetAddr),
-			zap.String("clientAddr", clientConn.RemoteAddr().String()),
-			zap.String("connectionID", fmt.Sprintf("%p", clientConn)))
-		targetConn.Close()
-	}()
-
-	// Write the HTTP/2 preface to target
-	if _, err := targetConn.Write([]byte(HTTP2Preface)); err != nil {
-		logging.Error("Failed to write preface", zap.Error(err))
+		Warn("Failed to connect to target (TCP)", zap.Error(err))
 		return
 	}
 
-	// Create buffered readers for framing
-	clientReader := bufio.NewReader(clientConn)
-	targetReader := bufio.NewReader(targetConn)
+	Info("Proxying Raw gRPC/TCP (Blind Forwarding)", zap.String("connID", connID))
 
+	defer outboundConn.Close()
+
+	// 3. Start Bi-directional Stream
+	ctx := context.Background()
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Handle client -> target (requests)
-	// Source for data is clientReader.
-	// Source for WindowUpdates (to keep data flowing) is clientConn.
 	go func() {
 		defer wg.Done()
-		// Args: reader, dest, sourceForUpdates, state, ctx, isRequest, bufferKey
-		handleHTTP2Stream(clientReader, targetConn, clientConn, state, ctx, true, clientConn)
+		handleTCPStream(clientConn, outboundConn, state, ctx, true, connID, targetAddr, config.BufferingEnabled)
 	}()
 
-	// Handle target -> client (responses)
-	// Source for data is targetReader.
-	// Source for WindowUpdates (to keep data flowing) is targetConn (THE SERVER).
 	go func() {
 		defer wg.Done()
-		// Args: reader, dest, sourceForUpdates, state, ctx, isRequest, bufferKey
-		handleHTTP2Stream(targetReader, clientConn, targetConn, state, ctx, false, clientConn)
+		handleTCPStream(outboundConn, clientConn, state, ctx, false, connID, targetAddr, config.BufferingEnabled)
 	}()
 
 	wg.Wait()
+	Debug("Connection closed", zap.String("connID", connID))
 }
 
-// processStreamThroughElementChain processes a complete stream (headers + payload) through the element chain
-// Returns verdict and whether the stream should be flushed (false if dropped)
-func processStreamThroughElementChain(ctx context.Context, state *ProxyState, connKey net.Conn, streamID uint32, isRequest bool, buf *bytes.Buffer) (element.Verdict, bool) {
-	// Get headers for this stream
-	headers, headersExist := state.headerManager.GetHeaders(connKey, streamID)
-	if !headersExist {
-		logging.Debug("No headers found for stream, skipping element chain processing",
-			zap.Uint32("streamID", streamID),
-			zap.Bool("isRequest", isRequest))
-		return element.VerdictPass, true
-	}
-
-	// Get accumulated payload for this stream
-	payload, payloadExists := state.payloadManager.GetPayload(connKey, streamID)
-	if !payloadExists || len(payload) == 0 {
-		logging.Debug("No payload found for stream, skipping element chain processing",
-			zap.Uint32("streamID", streamID),
-			zap.Bool("isRequest", isRequest))
-		return element.VerdictPass, true
-	}
+// processDataThroughElementChain processes gRPC data through the element chain
+// Returns verdict and whether the data should be forwarded (false if dropped)
+func processDataThroughElementChain(ctx context.Context, state *ProxyState, connID string, data []byte, isRequest bool, remoteAddr, targetAddr string) (element.Verdict, []byte, bool) {
+	// Create a copy of the data for processing
+	dataCopy := make([]byte, len(data))
+	copy(dataCopy, data)
 
 	// Create HTTP2RPCContext for element chain processing
-	// Note: GetHeaders() and GetPayload() already return copies, so we just need to convert types
+	// Note: We're using HTTP2RPCContext for gRPC messages over TCP
 	rpcCtx := &element.HTTP2RPCContext{
-		Headers:    element.Headers(headers), // Already a copy from GetHeaders(), just converting type
-		Payload:    payload,                  // Already a copy from GetPayload()
-		StreamID:   streamID,
+		Headers:    make(element.Headers),
+		Payload:    dataCopy,
 		IsRequest:  isRequest,
-		RemoteAddr: connKey.RemoteAddr().String(),
-	}
-
-	// Extract pseudo-headers if available
-	if path := rpcCtx.GetHeader(":path"); path != "" {
-		rpcCtx.Path = path
-	}
-	if method := rpcCtx.GetHeader(":method"); method != "" {
-		rpcCtx.Method = method
-	}
-	if authority := rpcCtx.GetHeader(":authority"); authority != "" {
-		rpcCtx.Authority = authority
+		RemoteAddr: remoteAddr,
 	}
 
 	// Process through element chain
@@ -710,284 +853,274 @@ func processStreamThroughElementChain(ctx context.Context, state *ProxyState, co
 	}
 
 	if err != nil {
-		logging.Error("Error processing stream through element chain",
-			zap.Uint32("streamID", streamID),
+		Error("Error processing data through element chain",
+			zap.String("connID", connID),
 			zap.Bool("isRequest", isRequest),
 			zap.Error(err))
 		// On error, pass through (don't drop)
-		return element.VerdictPass, true
+		return element.VerdictPass, data, true
 	}
 
 	if verdict == element.VerdictDrop {
-		logging.Debug("Stream dropped by element chain",
-			zap.Uint32("streamID", streamID),
-			zap.Bool("isRequest", isRequest))
-		return element.VerdictDrop, false
+		Debug("Data dropped by element chain",
+			zap.String("connID", connID),
+			zap.Bool("isRequest", isRequest),
+			zap.String("verdict", verdict.String()))
+		return element.VerdictDrop, nil, false
 	}
 
-	return element.VerdictPass, true
+	// Return the potentially modified data
+	return element.VerdictPass, rpcCtx.Payload, true
 }
 
-// handleHTTP2Stream processes HTTP/2 frames in a stream direction
-// Buffers stream-specific frames and flushes them when END_STREAM is received
-// Added sourceConn argument to send flow control updates back to the correct sender
-func handleHTTP2Stream(reader *bufio.Reader, destConn io.Writer, sourceConn io.Writer, state *ProxyState, ctx context.Context, isRequest bool, connKey net.Conn) {
-	// Create a framer that reads from the source
-	readFramer := http2.NewFramer(nil, reader)
+// handleTCPStream processes TCP data in one direction
+func handleTCPStream(srcConn net.Conn, dstConn net.Conn, state *ProxyState, ctx context.Context, isRequest bool, connID, targetAddr string, buffering bool) {
+	if buffering {
+		handleBufferedTCPStream(srcConn, dstConn, state, ctx, isRequest, connID, targetAddr)
+		return
+	}
 
-	// Direct framer for connection-level frames (SETTINGS, PING, GOAWAY, WINDOW_UPDATE)
-	directFramer := http2.NewFramer(destConn, nil)
-
-	// [FIX] Create a Source Framer using the dedicated sourceConn
-	// For Requests: sourceConn = Client (We tell Client to send more)
-	// For Responses: sourceConn = Server (We tell Server to send more)
-	sourceFramer := http2.NewFramer(sourceConn, nil)
+	buffer := make([]byte, DefaultBufferSize)
+	direction := "request"
+	if !isRequest {
+		direction = "response"
+	}
 
 	for {
-		frame, err := readFramer.ReadFrame()
+		n, err := srcConn.Read(buffer)
 		if err != nil {
 			if err != io.EOF {
-				logging.Debug("Frame read error", zap.Error(err), zap.Bool("isRequest", isRequest))
+				Debug("Read error",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Error(err))
 			}
 			return
 		}
 
-		// Log all received frames
-		logging.Debug("Received frame",
-			zap.String("type", fmt.Sprintf("%T", frame)),
-			zap.Bool("isRequest", isRequest),
-			zap.String("connKey", connKey.RemoteAddr().String()))
-
-		// Handle frames based on type
-		switch f := frame.(type) {
-		case *http2.DataFrame:
-			// Get the data from the frame
-			data := make([]byte, len(f.Data()))
-			copy(data, f.Data())
-
-			// Accumulate payload for element chain processing
-			state.payloadManager.AppendPayload(connKey, f.StreamID, data)
-
-			logging.Debug("DATA frame content",
-				zap.Uint32("streamID", f.StreamID),
-				zap.Int("dataLen", len(data)),
-				zap.ByteString("data", data),
-				zap.Bool("isRequest", isRequest))
-
-			// Forward DATA frame immediately to preserve HTTP/2 and HPACK ordering
-			if err := directFramer.WriteData(f.StreamID, f.StreamEnded(), data); err != nil {
-				logging.Error("Error forwarding DATA frame", zap.Error(err))
-				return
-			}
-
-			// Send Window Updates to the correct Source
-			if len(data) > 0 {
-				increment := uint32(len(data))
-
-				// 1. Send Connection-level Window Update (Stream ID 0)
-				if err := sourceFramer.WriteWindowUpdate(0, increment); err != nil {
-					logging.Error("Failed to send connection window update", zap.Error(err))
-					return
-				}
-
-				// 2. Send Stream-level Window Update (Current Stream ID)
-				if err := sourceFramer.WriteWindowUpdate(f.StreamID, increment); err != nil {
-					logging.Error("Failed to send stream window update", zap.Error(err))
-					return
-				}
-
-				logging.Debug("Sent Window Update to source",
-					zap.Uint32("streamID", f.StreamID),
-					zap.Uint32("increment", increment))
-			}
-
-			// If stream ended, just clean up per-stream state
-			if f.StreamEnded() {
-				// Clean up headers and payload for this stream
-				state.headerManager.RemoveHeaders(connKey, f.StreamID)
-				state.payloadManager.RemovePayload(connKey, f.StreamID)
-				logging.Debug("Completed stream",
-					zap.Uint32("streamID", f.StreamID),
-					zap.Bool("isRequest", isRequest),
-					zap.String("connKey", connKey.RemoteAddr().String()))
-			}
-
-		case *http2.HeadersFrame:
-			// Log when a new stream starts (first HEADERS frame)
-			logging.Info("Processing stream on existing TCP connection",
-				zap.Uint32("streamID", f.StreamID),
-				zap.Bool("isRequest", isRequest),
-				zap.String("connKey", connKey.RemoteAddr().String()),
-				zap.String("connectionID", fmt.Sprintf("%p", connKey)))
-			// Decode and store headers
-			blockFragment := f.HeaderBlockFragment()
-			if err := state.headerManager.DecodeAndStoreHeaders(connKey, f.StreamID, blockFragment, f.HeadersEnded(), isRequest); err != nil {
-				logging.Error("Error decoding headers", zap.Error(err))
-				// Continue processing even if decoding fails
-			} else {
-				// Log decoded headers when complete
-				if f.HeadersEnded() {
-					headers, _ := state.headerManager.GetHeaders(connKey, f.StreamID)
-					logging.Debug("Decoded HTTP/2 headers",
-						zap.Uint32("streamID", f.StreamID),
-						zap.Bool("isRequest", isRequest),
-						zap.Any("headers", headers),
-						zap.String("connKey", connKey.RemoteAddr().String()))
-				}
-			}
-
-			// Forward HEADERS frame immediately to preserve header ordering
-			if err := directFramer.WriteHeaders(http2.HeadersFrameParam{
-				StreamID:      f.StreamID,
-				BlockFragment: blockFragment,
-				EndHeaders:    f.HeadersEnded(),
-				EndStream:     f.StreamEnded(),
-				Priority:      f.Priority,
-			}); err != nil {
-				logging.Error("Error forwarding HEADERS frame", zap.Error(err))
-				return
-			}
-
-			logging.Debug("Forwarded HEADERS frame",
-				zap.Uint32("streamID", f.StreamID),
-				zap.Bool("endStream", f.StreamEnded()),
-				zap.Bool("isRequest", isRequest),
-				zap.String("connKey", connKey.RemoteAddr().String()))
-
-			// If stream ended, clean up headers
-			if f.StreamEnded() {
-				state.headerManager.RemoveHeaders(connKey, f.StreamID)
-				logging.Debug("Completed header-only stream",
-					zap.Uint32("streamID", f.StreamID),
-					zap.Bool("isRequest", isRequest),
-					zap.String("connKey", connKey.RemoteAddr().String()))
-			}
-
-		case *http2.SettingsFrame:
-			// Forward SETTINGS frames immediately (connection-level)
-			direction := "server"
-			if isRequest {
-				direction = "client"
-			}
-			logging.Debug("Encountered SETTINGS frame from " + direction)
-			if f.IsAck() {
-				// Forward SETTINGS ACK
-				logging.Debug("Forwarding SETTINGS ACK", zap.Bool("isRequest", isRequest))
-				if err := directFramer.WriteSettingsAck(); err != nil {
-					logging.Error("Error writing SETTINGS ACK frame", zap.Error(err))
-					return
-				}
-				logging.Debug("Successfully forwarded SETTINGS ACK", zap.Bool("isRequest", isRequest))
-			} else {
-				// Collect all settings from the frame
-				var settings []http2.Setting
-				f.ForeachSetting(func(s http2.Setting) error {
-					settings = append(settings, s)
-					logging.Debug("SETTINGS parameter",
-						zap.String("ID", s.ID.String()),
-						zap.Uint32("Val", s.Val))
-					return nil
-				})
-				logging.Debug("Forwarding SETTINGS frame",
-					zap.Bool("isRequest", isRequest),
-					zap.Int("numSettings", len(settings)))
-				// Forward SETTINGS frame with all settings
-				if err := directFramer.WriteSettings(settings...); err != nil {
-					logging.Error("Error writing SETTINGS frame", zap.Error(err))
-					return
-				}
-				logging.Debug("Successfully forwarded SETTINGS frame",
-					zap.Bool("isRequest", isRequest),
-					zap.Int("numSettings", len(settings)))
-			}
-
-		case *http2.PingFrame:
-			// Forward PING frames immediately (connection-level)
-			// Preserve the ACK flag from the original frame
-			if err := directFramer.WritePing(f.IsAck(), f.Data); err != nil {
-				logging.Error("Error writing PING frame", zap.Error(err))
-				return
-			}
-
-		case *http2.GoAwayFrame:
-			// Flush all pending buffers before forwarding GOAWAY (connection is shutting down)
-			logging.Debug("Received GOAWAY, flushing all pending buffers",
-				zap.Uint32("lastStreamID", f.StreamID),
-				zap.String("errCode", f.ErrCode.String()))
-			if err := state.bufferManager.FlushAllForConnection(connKey, destConn); err != nil {
-				logging.Error("Error flushing buffers on GOAWAY", zap.Error(err))
-				return
-			}
-
-			// Forward GOAWAY frame (connection-level)
-			if err := directFramer.WriteGoAway(f.StreamID, f.ErrCode, f.DebugData()); err != nil {
-				logging.Error("Error writing GOAWAY frame", zap.Error(err))
-				return
-			}
-
-		case *http2.RSTStreamFrame:
-			// Forward RST_STREAM immediately and clean up headers
-			if err := directFramer.WriteRSTStream(f.StreamID, f.ErrCode); err != nil {
-				logging.Error("Error forwarding RST_STREAM frame", zap.Error(err))
-				return
-			}
-
-			state.headerManager.RemoveHeaders(connKey, f.StreamID)
-			logging.Debug("Forwarded RST_STREAM and cleaned up headers",
-				zap.Uint32("streamID", f.StreamID),
-				zap.Bool("isRequest", isRequest),
-				zap.String("connKey", connKey.RemoteAddr().String()))
-
-		case *http2.WindowUpdateFrame:
-			if f.StreamID == 0 {
-				// Connection-level flow control - forward immediately
-				if err := directFramer.WriteWindowUpdate(f.StreamID, f.Increment); err != nil {
-					logging.Error("Error writing WINDOW_UPDATE frame", zap.Error(err))
-					return
-				}
-			} else {
-				// Stream-specific flow control - forward immediately
-				if err := directFramer.WriteWindowUpdate(f.StreamID, f.Increment); err != nil {
-					logging.Error("Error writing WINDOW_UPDATE frame", zap.Error(err))
-					return
-				}
-				logging.Debug("Forwarded WINDOW_UPDATE frame",
-					zap.Uint32("streamID", f.StreamID),
-					zap.Uint32("increment", f.Increment),
-					zap.Bool("isRequest", isRequest),
-					zap.String("connKey", connKey.RemoteAddr().String()))
-			}
-
-		case *http2.ContinuationFrame:
-			// Handle header block CONTINUATION frames.
-			// These carry additional HPACK-encoded header fragments for an
-			// existing HEADERS block.
-
-			blockFragment := f.HeaderBlockFragment()
-
-			// Feed continuation fragment into the HPACK decoder so that
-			// HeaderManager has the complete logical header block.
-			if err := state.headerManager.DecodeAndStoreHeaders(connKey, f.StreamID, blockFragment, f.HeadersEnded(), isRequest); err != nil {
-				logging.Error("Error decoding continuation headers", zap.Error(err))
-				// Continue proxying even if decoding fails.
-			}
-
-			// Forward CONTINUATION frame immediately to preserve header block ordering.
-			if err := directFramer.WriteContinuation(f.StreamID, f.HeadersEnded(), blockFragment); err != nil {
-				logging.Error("Error forwarding CONTINUATION frame", zap.Error(err))
-				return
-			}
-
-			logging.Debug("Forwarded CONTINUATION frame",
-				zap.Uint32("streamID", f.StreamID),
-				zap.Bool("endHeaders", f.HeadersEnded()),
-				zap.Bool("isRequest", isRequest),
-				zap.String("connKey", connKey.RemoteAddr().String()))
-
-		default:
-			// For other frame types, log and skip
-			logging.Debug("Unhandled frame type", zap.String("type", fmt.Sprintf("%T", frame)))
+		if n == 0 {
+			continue
 		}
+
+		data := buffer[:n]
+		Debug("Received gRPC/TCP data",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Int("dataLen", n),
+			zap.String("payload", string(data)))
+
+		// Process through element chain
+		verdict, processedData, shouldForward := processDataThroughElementChain(
+			ctx, state, connID, data, isRequest,
+			srcConn.RemoteAddr().String(), targetAddr)
+
+		if !shouldForward {
+			// Data was dropped by element chain
+			Debug("Data dropped, not forwarding",
+				zap.String("connID", connID),
+				zap.String("direction", direction),
+				zap.String("verdict", verdict.String()))
+			continue
+		}
+
+		// Forward processed data to destination
+		if len(processedData) > 0 {
+			written, err := dstConn.Write(processedData)
+			if err != nil {
+				Error("Write error",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Error(err))
+				return
+			}
+			if written != len(processedData) {
+				Warn("Partial write",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Int("expected", len(processedData)),
+					zap.Int("written", written))
+			}
+			Debug("Forwarded gRPC/TCP data",
+				zap.String("connID", connID),
+				zap.String("direction", direction),
+				zap.Int("dataLen", len(processedData)),
+				zap.String("payload", string(processedData)))
+		}
+	}
+}
+
+// handleBufferedTCPStream processes TCP data in buffering mode (waiting for full gRPC message)
+func handleBufferedTCPStream(srcConn net.Conn, dstConn net.Conn, state *ProxyState, ctx context.Context, isRequest bool, connID, targetAddr string) {
+	direction := "request"
+	if !isRequest {
+		direction = "response"
+	}
+
+	Info("Starting buffered TCP stream handler",
+		zap.String("connID", connID),
+		zap.String("direction", direction),
+		zap.String("srcAddr", srcConn.RemoteAddr().String()),
+		zap.String("dstAddr", dstConn.RemoteAddr().String()),
+		zap.String("targetAddr", targetAddr))
+
+	// Create gRPC frame reader to handle gRPC framing
+	frameReader := NewGRPCFrameReader(srcConn)
+	Debug("Created gRPC frame reader",
+		zap.String("connID", connID),
+		zap.String("direction", direction))
+
+	// Track frame count per connection
+	frameCount := 0
+	// Track HTTP/2 mode (will be set after first frame read)
+	isHTTP2 := false
+	http2PrefaceWritten := false
+
+	for {
+		Debug("Attempting to read gRPC frame",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Int("previousFrameCount", frameCount))
+
+		// ReadFrame attempts to read a complete gRPC frame (header + payload)
+		// It returns nil if the frame is incomplete (need more data)
+		frame, err := frameReader.ReadFrame()
+
+		// Check if we're in HTTP/2 mode after first read
+		if frameCount == 0 {
+			isHTTP2 = frameReader.IsHTTP2()
+			if isHTTP2 {
+				Info("Detected HTTP/2 mode for this connection direction",
+					zap.String("connID", connID),
+					zap.String("direction", direction))
+			}
+		}
+
+		if err != nil {
+			if err == io.EOF {
+				Info("Connection closed (EOF)",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Int("totalFramesProcessed", frameCount))
+			} else if err == io.ErrUnexpectedEOF {
+				Warn("Connection closed unexpectedly (partial frame)",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Int("totalFramesProcessed", frameCount),
+					zap.Error(err))
+			} else {
+				// Check if this is an HTTP/2 detection error
+				errStr := err.Error()
+				if strings.Contains(errStr, "HTTP/2") {
+					Warn("HTTP/2 detected in buffering mode - buffering mode requires raw gRPC frames, not HTTP/2 wrapped frames",
+						zap.String("connID", connID),
+						zap.String("direction", direction),
+						zap.String("suggestion", "Consider disabling buffering mode for gRPC over HTTP/2"),
+						zap.Int("totalFramesProcessed", frameCount),
+						zap.Error(err))
+				} else {
+					Error("ReadFrame error",
+						zap.String("connID", connID),
+						zap.String("direction", direction),
+						zap.Int("totalFramesProcessed", frameCount),
+						zap.Error(err))
+				}
+			}
+			Info("Exiting buffered TCP stream handler",
+				zap.String("connID", connID),
+				zap.String("direction", direction),
+				zap.Int("totalFramesProcessed", frameCount))
+			return
+		}
+
+		// If frame is nil, it means we have a partial frame, continue waiting
+		// Note: This should not happen with the updated ReadFrame implementation
+		// which returns errors instead of nil for EOF cases
+		if frame == nil {
+			Debug("Partial frame received, waiting for more data",
+				zap.String("connID", connID),
+				zap.String("direction", direction))
+			continue
+		}
+
+		// Increment frame count
+		frameCount++
+
+		// Log complete gRPC message
+		Info("Received Complete gRPC Message",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Bool("compressed", frame.Compressed),
+			zap.Uint32("length", frame.Length),
+			zap.Int("frameCount", frameCount),
+			zap.Int("packetCount", frame.PacketCount),
+			zap.Int("dataSize", len(frame.Data)))
+
+		Debug("Processing gRPC message through element chain",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Int("frameCount", frameCount),
+			zap.Int("dataSize", len(frame.Data)))
+
+		// Process complete gRPC message through element chain
+		verdict, processedData, shouldForward := processDataThroughElementChain(
+			ctx, state, connID, frame.Data, isRequest,
+			srcConn.RemoteAddr().String(), targetAddr)
+
+		Debug("Element chain processing completed",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.String("verdict", verdict.String()),
+			zap.Bool("shouldForward", shouldForward),
+			zap.Int("originalDataSize", len(frame.Data)),
+			zap.Int("processedDataSize", len(processedData)),
+			zap.Int("frameCount", frameCount))
+
+		if !shouldForward {
+			Info("gRPC Message dropped by element chain",
+				zap.String("connID", connID),
+				zap.String("direction", direction),
+				zap.String("verdict", verdict.String()),
+				zap.Int("frameCount", frameCount),
+				zap.Int("droppedDataSize", len(frame.Data)))
+			continue
+		}
+
+		// Create a new frame with processed data (preserve compression flag)
+		processedFrame := &GRPCFrame{
+			Compressed: frame.Compressed,
+			Length:     uint32(len(processedData)),
+			Data:       processedData,
+		}
+
+		Debug("Preparing to write processed frame",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Bool("compressed", processedFrame.Compressed),
+			zap.Uint32("frameLength", processedFrame.Length),
+			zap.Int("dataSize", len(processedData)),
+			zap.Int("frameCount", frameCount))
+
+		// Send the processed frame (write HTTP/2 frames if in HTTP/2 mode)
+		if err := WriteFrame(dstConn, processedFrame, isHTTP2, &http2PrefaceWritten); err != nil {
+			Error("WriteFrame error",
+				zap.String("connID", connID),
+				zap.String("direction", direction),
+				zap.Int("frameCount", frameCount),
+				zap.Uint32("frameLength", processedFrame.Length),
+				zap.Int("dataSize", len(processedData)),
+				zap.Error(err))
+			return
+		}
+
+		Info("Forwarded gRPC Message",
+			zap.String("connID", connID),
+			zap.String("direction", direction),
+			zap.Int("dataLen", len(processedData)),
+			zap.Uint32("frameLength", processedFrame.Length),
+			zap.Bool("compressed", processedFrame.Compressed),
+			zap.Int("frameCount", frameCount),
+			zap.Int("originalDataSize", len(frame.Data)),
+			zap.Int("processedDataSize", len(processedData)))
 	}
 }
 
@@ -996,5 +1129,5 @@ func waitForShutdown() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	logging.Info("Shutting down proxy...")
+	Info("Shutting down proxy...")
 }

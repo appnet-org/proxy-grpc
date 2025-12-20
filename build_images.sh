@@ -9,7 +9,7 @@ pushd "${SCRIPT_DIR}/../" > /dev/null
 
 # Build settings
 DOCKERFILE_PATH="${SCRIPT_DIR}/Dockerfile"
-IMAGE_NAME="symphony-proxy-h2"
+IMAGE_NAME="symphony-proxy-grpc"
 FULL_IMAGE="appnetorg/${IMAGE_NAME}:latest"
 
 # Build the Docker image from the repo root
