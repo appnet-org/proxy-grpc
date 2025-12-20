@@ -106,15 +106,17 @@ type GRPCFrame struct {
 	Compressed  bool
 	Length      uint32
 	Data        []byte
-	PacketCount int // Number of TCP packets needed to receive this frame
+	PacketCount int    // Number of TCP packets needed to receive this frame
+	StreamID    uint32 // HTTP/2 stream ID (0 for raw gRPC frames)
 }
 
 // GRPCFrameReader reads gRPC frames from a connection
 type GRPCFrameReader struct {
-	conn                net.Conn
-	buf                 []byte
-	isHTTP2             bool
-	http2PrefaceSkipped bool
+	conn                  net.Conn
+	buf                   []byte
+	isHTTP2               bool
+	http2PrefaceSkipped   bool
+	http2PrefaceForwarded bool // Track if we've forwarded the preface
 }
 
 // NewGRPCFrameReader creates a new GRPC frame reader
@@ -133,7 +135,8 @@ func (r *GRPCFrameReader) IsHTTP2() bool {
 // ReadFrame reads a complete gRPC frame
 // Returns the frame and the number of TCP reads (packets) needed to receive it
 // Handles both raw gRPC frames and gRPC over HTTP/2
-func (r *GRPCFrameReader) ReadFrame() (*GRPCFrame, error) {
+// If forwardConn is provided and HTTP/2 is detected, control frames will be forwarded
+func (r *GRPCFrameReader) ReadFrame(forwardConn net.Conn) (*GRPCFrame, error) {
 	// If we haven't determined the protocol yet, peek at the first bytes
 	if !r.isHTTP2 && !r.http2PrefaceSkipped {
 		// Peek at first 5 bytes to detect HTTP/2 connection preface
@@ -154,7 +157,7 @@ func (r *GRPCFrameReader) ReadFrame() (*GRPCFrame, error) {
 				r.isHTTP2 = true
 				Info("Detected HTTP/2 connection preface, switching to HTTP/2 frame parsing",
 					zap.String("conn", r.conn.RemoteAddr().String()))
-				// Read and discard the full HTTP/2 connection preface (24 bytes total)
+				// Read the full HTTP/2 connection preface (24 bytes total)
 				// We already read 5 bytes, need 19 more
 				prefaceRemaining := make([]byte, 19)
 				offset := 0
@@ -165,8 +168,13 @@ func (r *GRPCFrameReader) ReadFrame() (*GRPCFrame, error) {
 					}
 					offset += read
 				}
+				// Store the full preface for forwarding
+				fullPreface := make([]byte, 24)
+				copy(fullPreface[0:5], peekBuf)
+				copy(fullPreface[5:24], prefaceRemaining)
+				r.buf = append(r.buf, fullPreface...)
 				r.http2PrefaceSkipped = true
-				Debug("Skipped HTTP/2 connection preface",
+				Debug("Read HTTP/2 connection preface (will be forwarded with first frame)",
 					zap.String("conn", r.conn.RemoteAddr().String()))
 			} else {
 				// Not HTTP/2, treat as raw gRPC frame
@@ -175,41 +183,178 @@ func (r *GRPCFrameReader) ReadFrame() (*GRPCFrame, error) {
 		}
 	}
 
-	// If we have buffered data, use it first
-	if len(r.buf) > 0 {
+	// If we have buffered data and it's not HTTP/2, use it for raw gRPC
+	// If it's HTTP/2, the buffer contains the preface which will be forwarded with the first frame
+	if len(r.buf) > 0 && !r.isHTTP2 {
 		// Handle raw gRPC frame from buffer
-		return r.readRawGRPCFrame()
+		return r.readRawGRPCFrame(forwardConn)
 	}
 
 	if r.isHTTP2 {
-		return r.readHTTP2Frame()
+		// For HTTP/2, forward control frames if forwardConn is provided
+		return r.readHTTP2Frame(forwardConn)
 	}
 
-	return r.readRawGRPCFrame()
+	return r.readRawGRPCFrame(forwardConn)
+}
+
+// getHTTP2FrameTypeName returns a human-readable name for HTTP/2 frame types
+func getHTTP2FrameTypeName(frameType uint8) string {
+	names := map[uint8]string{
+		0: "DATA",
+		1: "HEADERS",
+		2: "PRIORITY",
+		3: "RST_STREAM",
+		4: "SETTINGS",
+		5: "PUSH_PROMISE",
+		6: "PING",
+		7: "GOAWAY",
+		8: "WINDOW_UPDATE",
+		9: "CONTINUATION",
+	}
+	if name, ok := names[frameType]; ok {
+		return name
+	}
+	return fmt.Sprintf("UNKNOWN(%d)", frameType)
+}
+
+// extractGRPCFromHTTP2DataFrame extracts gRPC message from an HTTP/2 DATA frame
+func (r *GRPCFrameReader) extractGRPCFromHTTP2DataFrame(h2Header []byte, payload []byte, forwardConn net.Conn) (*GRPCFrame, error) {
+	// Parse HTTP/2 frame header
+	frameType := h2Header[3]
+	flags := h2Header[4]
+	streamID := uint32(h2Header[5])<<24 | uint32(h2Header[6])<<16 | uint32(h2Header[7])<<8 | uint32(h2Header[8])
+	streamID &= 0x7FFFFFFF
+
+	if frameType != 0 {
+		return nil, fmt.Errorf("expected DATA frame (type 0), got type %d", frameType)
+	}
+
+	// DATA frame contains gRPC message
+	// gRPC payload format: 1 byte compression flag + 4 bytes length + data
+	if len(payload) < 5 {
+		return nil, fmt.Errorf("HTTP/2 DATA frame too small for gRPC payload: %d bytes", len(payload))
+	}
+
+	compressed := (payload[0] & 0x01) != 0
+	grpcLength := binary.BigEndian.Uint32(payload[1:5])
+
+	if len(payload) < 5+int(grpcLength) {
+		return nil, fmt.Errorf("HTTP/2 DATA frame incomplete: expected %d bytes, got %d", 5+int(grpcLength), len(payload))
+	}
+
+	grpcData := payload[5 : 5+grpcLength]
+
+	Info("Extracted gRPC message from HTTP/2 DATA frame",
+		zap.String("conn", r.conn.RemoteAddr().String()),
+		zap.Uint32("streamID", streamID),
+		zap.Bool("compressed", compressed),
+		zap.Uint32("grpcLength", grpcLength),
+		zap.Int("dataSize", len(grpcData)),
+		zap.Uint8("flags", flags))
+
+	return &GRPCFrame{
+		Compressed:  compressed,
+		Length:      grpcLength,
+		Data:        grpcData,
+		PacketCount: 1, // Approximate
+		StreamID:    streamID,
+	}, nil
 }
 
 // readHTTP2Frame reads an HTTP/2 frame and extracts gRPC data from DATA frames
-func (r *GRPCFrameReader) readHTTP2Frame() (*GRPCFrame, error) {
+// If forwardConn is provided, non-DATA frames will be forwarded immediately
+func (r *GRPCFrameReader) readHTTP2Frame(forwardConn net.Conn) (*GRPCFrame, error) {
 	packetCount := 0
+	frameCount := 0
+
+	Info("Starting HTTP/2 frame reading loop",
+		zap.String("conn", r.conn.RemoteAddr().String()))
 
 	for {
+		frameCount++
+		Debug("Reading HTTP/2 frame",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.Int("frameCount", frameCount),
+			zap.Int("packetCount", packetCount))
+
 		// Read HTTP/2 frame header (9 bytes)
 		// Format: Length (24 bits) + Type (8 bits) + Flags (8 bits) + Stream ID (31 bits)
 		h2Header := make([]byte, 9)
 		headerOffset := 0
 		for headerOffset < 9 {
+			Debug("Reading HTTP/2 frame header bytes",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("headerOffset", headerOffset),
+				zap.Int("remaining", 9-headerOffset),
+				zap.Int("packetCount", packetCount+1))
+
 			n, err := r.conn.Read(h2Header[headerOffset:])
 			packetCount++
 			if err != nil {
+				// Check if this is a connection reset or closed connection
 				if err == io.EOF {
+					Debug("EOF while reading HTTP/2 frame header",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.Int("headerOffset", headerOffset),
+						zap.Int("packetCount", packetCount),
+						zap.Int("frameCount", frameCount))
 					return nil, io.EOF
 				}
+				// Log connection errors but don't treat them as fatal - the connection might have been closed
+				errStr := err.Error()
+				if strings.Contains(errStr, "connection reset") || strings.Contains(errStr, "broken pipe") {
+					Info("Connection closed/reset while reading HTTP/2 frame",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.Int("headerOffset", headerOffset),
+						zap.Int("packetCount", packetCount),
+						zap.Int("frameCount", frameCount),
+						zap.Error(err))
+					return nil, io.EOF
+				}
+				Error("Error reading HTTP/2 frame header",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Int("headerOffset", headerOffset),
+					zap.Int("bytesRead", n),
+					zap.Int("packetCount", packetCount),
+					zap.Int("frameCount", frameCount),
+					zap.Error(err))
 				return nil, err
 			}
 			if n == 0 {
+				Debug("EOF while reading HTTP/2 frame header",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Int("headerOffset", headerOffset),
+					zap.Int("packetCount", packetCount),
+					zap.Int("frameCount", frameCount))
 				return nil, io.EOF
 			}
 			headerOffset += n
+
+			Debug("Read HTTP/2 frame header bytes",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("bytesRead", n),
+				zap.Int("headerOffset", headerOffset),
+				zap.Int("packetCount", packetCount))
+		}
+
+		// Check if this is actually the HTTP/2 connection preface (shouldn't happen, but handle it)
+		if h2Header[0] == 0x50 && h2Header[1] == 0x52 && h2Header[2] == 0x49 && h2Header[3] == 0x20 && h2Header[4] == 0x2a {
+			Warn("Unexpected HTTP/2 connection preface encountered while reading frames, skipping",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Int("frameCount", frameCount))
+			// Read and discard the remaining 15 bytes of the preface
+			prefaceRemaining := make([]byte, 15)
+			offset := 0
+			for offset < 15 {
+				n, err := r.conn.Read(prefaceRemaining[offset:])
+				if err != nil {
+					return nil, fmt.Errorf("failed to read remaining HTTP/2 connection preface: %w", err)
+				}
+				offset += n
+			}
+			// Continue to read the next frame
+			continue
 		}
 
 		// Parse HTTP/2 frame header
@@ -219,58 +364,169 @@ func (r *GRPCFrameReader) readHTTP2Frame() (*GRPCFrame, error) {
 		streamID := uint32(h2Header[5])<<24 | uint32(h2Header[6])<<16 | uint32(h2Header[7])<<8 | uint32(h2Header[8])
 		streamID &= 0x7FFFFFFF // Clear R bit
 
-		Debug("Read HTTP/2 frame header",
+		// Validate frame length (HTTP/2 max frame size is 2^24-1 = 16,777,215 bytes)
+		// But in practice, frames are typically much smaller (default max is 16384)
+		// Reject frames larger than 16MB (absolute max) or suspiciously large frames (>1MB suggests misalignment)
+		if length > 16777215 {
+			Error("HTTP/2 frame length exceeds maximum (2^24-1)",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("length", length),
+				zap.Uint8("frameType", frameType),
+				zap.String("headerHex", fmt.Sprintf("%x", h2Header)))
+			return nil, fmt.Errorf("HTTP/2 frame length %d exceeds maximum frame size (16777215)", length)
+		}
+		if length > 1024*1024 { // 1MB - suspiciously large, likely misalignment
+			Warn("HTTP/2 frame length is suspiciously large, possible data misalignment",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("length", length),
+				zap.Uint8("frameType", frameType),
+				zap.String("headerHex", fmt.Sprintf("%x", h2Header)),
+				zap.String("suggestion", "This might indicate the connection preface was not properly consumed"))
+			// Still try to read it, but log a warning
+		}
+
+		frameTypeName := getHTTP2FrameTypeName(frameType)
+
+		Info("Read HTTP/2 frame header",
 			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.String("frameType", frameTypeName),
 			zap.Uint8("type", frameType),
 			zap.Uint8("flags", flags),
 			zap.Uint32("streamID", streamID),
-			zap.Uint32("length", length))
+			zap.Uint32("length", length),
+			zap.Int("frameCount", frameCount),
+			zap.Int("packetCount", packetCount),
+			zap.String("headerHex", fmt.Sprintf("%x", h2Header)))
 
 		// Read frame payload
 		var payload []byte
 		if length > 0 {
+			Debug("Reading HTTP/2 frame payload",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint32("streamID", streamID),
+				zap.Uint32("payloadLength", length))
+
 			payload = make([]byte, length)
 			payloadOffset := 0
 			for payloadOffset < int(length) {
+				remaining := int(length) - payloadOffset
+				Debug("Reading HTTP/2 frame payload bytes",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.String("frameType", frameTypeName),
+					zap.Uint32("streamID", streamID),
+					zap.Int("payloadOffset", payloadOffset),
+					zap.Int("remaining", remaining),
+					zap.Uint32("totalLength", length),
+					zap.Int("packetCount", packetCount+1))
+
 				n, err := r.conn.Read(payload[payloadOffset:])
 				packetCount++
 				if err != nil {
+					Error("Error reading HTTP/2 frame payload",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.String("frameType", frameTypeName),
+						zap.Uint32("streamID", streamID),
+						zap.Int("payloadOffset", payloadOffset),
+						zap.Uint32("expectedLength", length),
+						zap.Int("bytesRead", payloadOffset),
+						zap.Int("packetCount", packetCount),
+						zap.Error(err))
 					if err == io.EOF {
 						return nil, io.ErrUnexpectedEOF
 					}
 					return nil, err
 				}
 				if n == 0 {
+					Debug("EOF while reading HTTP/2 frame payload",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.String("frameType", frameTypeName),
+						zap.Uint32("streamID", streamID),
+						zap.Int("payloadOffset", payloadOffset),
+						zap.Uint32("expectedLength", length),
+						zap.Int("packetCount", packetCount))
 					return nil, io.EOF
 				}
 				payloadOffset += n
+
+				Debug("Read HTTP/2 frame payload bytes",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.String("frameType", frameTypeName),
+					zap.Uint32("streamID", streamID),
+					zap.Int("bytesRead", n),
+					zap.Int("payloadOffset", payloadOffset),
+					zap.Uint32("expectedLength", length),
+					zap.Int("remaining", int(length)-payloadOffset),
+					zap.Int("packetCount", packetCount))
 			}
+
+			Info("Completed reading HTTP/2 frame payload",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint32("streamID", streamID),
+				zap.Uint32("payloadLength", length),
+				zap.Int("totalBytesRead", len(payload)),
+				zap.Int("packetCount", packetCount))
+		} else {
+			Debug("HTTP/2 frame has zero-length payload",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint32("streamID", streamID),
+				zap.Int("packetCount", packetCount))
 		}
 
 		// Type 0 = DATA frame (contains gRPC payload)
 		if frameType == 0 {
+			Info("Processing HTTP/2 DATA frame",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("streamID", streamID),
+				zap.Uint32("payloadLength", length),
+				zap.Int("payloadSize", len(payload)),
+				zap.Uint8("flags", flags))
+
 			// DATA frame contains gRPC message
 			// gRPC payload format: 1 byte compression flag + 4 bytes length + data
 			if len(payload) < 5 {
+				Error("HTTP/2 DATA frame too small for gRPC payload",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Uint32("streamID", streamID),
+					zap.Int("payloadSize", len(payload)),
+					zap.Int("minimumRequired", 5))
 				return nil, fmt.Errorf("HTTP/2 DATA frame too small for gRPC payload: %d bytes", len(payload))
 			}
 
 			compressed := (payload[0] & 0x01) != 0
 			grpcLength := binary.BigEndian.Uint32(payload[1:5])
 
+			Debug("Parsed gRPC header from HTTP/2 DATA frame",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("streamID", streamID),
+				zap.Bool("compressed", compressed),
+				zap.Uint32("grpcLength", grpcLength),
+				zap.Int("payloadSize", len(payload)),
+				zap.String("firstBytesHex", fmt.Sprintf("%x", payload[:min(10, len(payload))])))
+
 			if len(payload) < 5+int(grpcLength) {
+				Error("HTTP/2 DATA frame incomplete for gRPC payload",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.Uint32("streamID", streamID),
+					zap.Uint32("grpcLength", grpcLength),
+					zap.Int("payloadSize", len(payload)),
+					zap.Int("expectedSize", 5+int(grpcLength)),
+					zap.Int("missingBytes", 5+int(grpcLength)-len(payload)))
 				return nil, fmt.Errorf("HTTP/2 DATA frame incomplete: expected %d bytes, got %d", 5+int(grpcLength), len(payload))
 			}
 
 			grpcData := payload[5 : 5+grpcLength]
 
-			Info("Extracted gRPC message from HTTP/2 DATA frame",
+			Info("Successfully extracted gRPC message from HTTP/2 DATA frame",
 				zap.String("conn", r.conn.RemoteAddr().String()),
 				zap.Uint32("streamID", streamID),
 				zap.Bool("compressed", compressed),
 				zap.Uint32("grpcLength", grpcLength),
 				zap.Int("dataSize", len(grpcData)),
-				zap.Int("packetCount", packetCount))
+				zap.Int("packetCount", packetCount),
+				zap.Int("frameCount", frameCount))
 
 			return &GRPCFrame{
 				Compressed:  compressed,
@@ -280,17 +536,96 @@ func (r *GRPCFrameReader) readHTTP2Frame() (*GRPCFrame, error) {
 			}, nil
 		}
 
-		// Skip non-DATA frames (SETTINGS, WINDOW_UPDATE, etc.)
-		Debug("Skipping HTTP/2 frame (not DATA)",
+		// Forward non-DATA frames (SETTINGS, WINDOW_UPDATE, etc.) if forwardConn is provided
+		if forwardConn != nil {
+			// Write HTTP/2 connection preface before the first frame if not already written
+			if !r.http2PrefaceForwarded {
+				// Check if we have a stored preface in the buffer (from detection)
+				if len(r.buf) >= 24 {
+					// Use the stored preface
+					preface := r.buf[:24]
+					if _, err := forwardConn.Write(preface); err != nil {
+						Error("Failed to write HTTP/2 connection preface when forwarding",
+							zap.String("conn", r.conn.RemoteAddr().String()),
+							zap.Error(err))
+						return nil, fmt.Errorf("failed to write HTTP/2 connection preface: %w", err)
+					}
+					r.buf = r.buf[24:]
+					Debug("Forwarded stored HTTP/2 connection preface",
+						zap.String("conn", r.conn.RemoteAddr().String()))
+				} else {
+					// Generate a new preface (for server-initiated HTTP/2)
+					preface := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+					if _, err := forwardConn.Write(preface); err != nil {
+						Error("Failed to write HTTP/2 connection preface when forwarding",
+							zap.String("conn", r.conn.RemoteAddr().String()),
+							zap.Error(err))
+						return nil, fmt.Errorf("failed to write HTTP/2 connection preface: %w", err)
+					}
+					Debug("Wrote new HTTP/2 connection preface before forwarding first frame",
+						zap.String("conn", r.conn.RemoteAddr().String()))
+				}
+				r.http2PrefaceForwarded = true
+			}
+
+			// Reconstruct the full HTTP/2 frame (header + payload)
+			fullFrame := make([]byte, 9+len(payload))
+			copy(fullFrame[0:9], h2Header)
+			if len(payload) > 0 {
+				copy(fullFrame[9:], payload)
+			}
+
+			Info("Forwarding HTTP/2 control frame",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint8("type", frameType),
+				zap.Uint32("streamID", streamID),
+				zap.Uint32("length", length),
+				zap.Int("frameSize", len(fullFrame)))
+
+			if _, err := forwardConn.Write(fullFrame); err != nil {
+				Error("Failed to forward HTTP/2 control frame",
+					zap.String("conn", r.conn.RemoteAddr().String()),
+					zap.String("frameType", frameTypeName),
+					zap.Error(err))
+				return nil, fmt.Errorf("failed to forward HTTP/2 frame: %w", err)
+			}
+
+			Debug("Successfully forwarded HTTP/2 control frame",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint32("streamID", streamID))
+		} else {
+			Info("Skipping HTTP/2 frame (not DATA, no forward connection)",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.String("frameType", frameTypeName),
+				zap.Uint8("type", frameType),
+				zap.Uint32("streamID", streamID),
+				zap.Uint32("length", length),
+				zap.Int("payloadSize", len(payload)),
+				zap.Int("frameCount", frameCount),
+				zap.Int("packetCount", packetCount),
+				zap.String("payloadPreview", fmt.Sprintf("%x", payload[:min(32, len(payload))])))
+		}
+
+		Debug("Continuing HTTP/2 frame reading loop",
 			zap.String("conn", r.conn.RemoteAddr().String()),
-			zap.Uint8("type", frameType),
-			zap.Uint32("streamID", streamID),
-			zap.Uint32("length", length))
+			zap.Int("frameCount", frameCount),
+			zap.Int("packetCount", packetCount))
 	}
 }
 
+// min returns the minimum of two integers
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // readRawGRPCFrame reads a raw gRPC frame (5-byte header format)
-func (r *GRPCFrameReader) readRawGRPCFrame() (*GRPCFrame, error) {
+// If forwardConn is provided and HTTP/2 is detected, it will switch to HTTP/2 mode
+func (r *GRPCFrameReader) readRawGRPCFrame(forwardConn net.Conn) (*GRPCFrame, error) {
 	packetCount := 0
 
 	Debug("Reading raw gRPC frame",
@@ -345,6 +680,119 @@ func (r *GRPCFrameReader) readRawGRPCFrame() (*GRPCFrame, error) {
 			zap.Int("packetCount", packetCount))
 	}
 
+	// First check if this is the HTTP/2 connection preface (shouldn't happen here, but handle it)
+	if header[0] == 0x50 && header[1] == 0x52 && header[2] == 0x49 && header[3] == 0x20 && header[4] == 0x2a {
+		Warn("HTTP/2 connection preface detected in readRawGRPCFrame, this should have been handled earlier",
+			zap.String("conn", r.conn.RemoteAddr().String()),
+			zap.String("headerHex", fmt.Sprintf("%x", header)))
+		// Read remaining bytes and store in buffer for forwarding
+		prefaceRemaining := make([]byte, 19)
+		offset := 0
+		for offset < 19 {
+			n, err := r.conn.Read(prefaceRemaining[offset:])
+			if err != nil {
+				return nil, fmt.Errorf("failed to read remaining HTTP/2 connection preface: %w", err)
+			}
+			offset += n
+		}
+		fullPreface := make([]byte, 24)
+		copy(fullPreface[0:5], header)
+		copy(fullPreface[5:24], prefaceRemaining)
+		r.buf = append(r.buf, fullPreface...)
+		r.isHTTP2 = true
+		r.http2PrefaceSkipped = true
+		// Continue to read HTTP/2 frames
+		return r.readHTTP2Frame(forwardConn)
+	}
+
+	// Check if this might be HTTP/2 instead of raw gRPC
+	// HTTP/2 frame: 3 bytes length (24-bit) + 1 byte type + 1 byte flags + 4 bytes stream ID
+	// Raw gRPC frame: 1 byte flags + 4 bytes length (32-bit)
+	// If we interpret the 5 bytes as HTTP/2: bytes 0-2 = length, byte 3 = type, byte 4 = flags
+	http2Length24 := uint32(header[0])<<16 | uint32(header[1])<<8 | uint32(header[2])
+	http2Type := header[3]
+	http2Flags := header[4]
+
+	// Check if this looks like HTTP/2:
+	// 1. Length is reasonable for HTTP/2 (typically < 16384, but can be up to 2^24-1)
+	// 2. Type is valid HTTP/2 frame type (0-9)
+	// 3. First byte is 0x00 (common for both, but HTTP/2 length often starts with 0x00)
+	if http2Length24 <= 16777215 && http2Type <= 9 && header[0] == 0x00 {
+		// Read 4 more bytes to complete HTTP/2 frame header (stream ID)
+		streamIDBytes := make([]byte, 4)
+		streamIDOffset := 0
+		for streamIDOffset < 4 {
+			n, err := r.conn.Read(streamIDBytes[streamIDOffset:])
+			if err != nil {
+				// If we can't read, treat as raw gRPC
+				break
+			}
+			streamIDOffset += n
+		}
+
+		if streamIDOffset == 4 {
+			// We have a complete HTTP/2 frame header
+			http2StreamID := uint32(streamIDBytes[0])<<24 | uint32(streamIDBytes[1])<<16 | uint32(streamIDBytes[2])<<8 | uint32(streamIDBytes[3])
+			http2StreamID &= 0x7FFFFFFF // Clear R bit
+
+			Info("Detected HTTP/2 frame (not raw gRPC), switching to HTTP/2 mode",
+				zap.String("conn", r.conn.RemoteAddr().String()),
+				zap.Uint32("http2Length", http2Length24),
+				zap.Uint8("http2Type", http2Type),
+				zap.String("http2TypeName", getHTTP2FrameTypeName(http2Type)),
+				zap.Uint8("http2Flags", http2Flags),
+				zap.Uint32("http2StreamID", http2StreamID))
+
+			// Switch to HTTP/2 mode
+			r.isHTTP2 = true
+			r.http2PrefaceSkipped = true // No preface on server side
+
+			// Reconstruct the complete HTTP/2 frame header
+			h2Header := make([]byte, 9)
+			copy(h2Header[0:5], header[0:5])
+			copy(h2Header[5:9], streamIDBytes)
+
+			// Read the frame payload
+			var payload []byte
+			if http2Length24 > 0 {
+				payload = make([]byte, http2Length24)
+				payloadOffset := 0
+				for payloadOffset < int(http2Length24) {
+					n, err := r.conn.Read(payload[payloadOffset:])
+					if err != nil {
+						return nil, fmt.Errorf("failed to read HTTP/2 frame payload: %w", err)
+					}
+					payloadOffset += n
+				}
+			}
+
+			// Process the HTTP/2 frame
+			if http2Type == 0 {
+				// DATA frame - extract gRPC payload
+				return r.extractGRPCFromHTTP2DataFrame(h2Header, payload, forwardConn)
+			} else {
+				// Control frame - forward it
+				if forwardConn != nil {
+					fullFrame := make([]byte, 9+len(payload))
+					copy(fullFrame[0:9], h2Header)
+					if len(payload) > 0 {
+						copy(fullFrame[9:], payload)
+					}
+					if _, err := forwardConn.Write(fullFrame); err != nil {
+						return nil, fmt.Errorf("failed to forward HTTP/2 frame: %w", err)
+					}
+					Info("Forwarded HTTP/2 control frame",
+						zap.String("conn", r.conn.RemoteAddr().String()),
+						zap.String("frameType", getHTTP2FrameTypeName(http2Type)),
+						zap.Uint32("streamID", http2StreamID))
+				}
+				// Continue reading next frame
+				return r.readHTTP2Frame(forwardConn)
+			}
+		}
+	}
+
+	// Treat as raw gRPC frame
 	compressed := (header[0] & 0x01) != 0
 	length := binary.BigEndian.Uint32(header[1:5])
 
@@ -356,7 +804,7 @@ func (r *GRPCFrameReader) readRawGRPCFrame() (*GRPCFrame, error) {
 		zap.Int("packetCount", packetCount),
 		zap.String("headerHex", fmt.Sprintf("%x", header)))
 
-	// Validate length (sanity check - if it's unreasonably large, might be HTTP/2)
+	// Validate length (sanity check)
 	if length > 100*1024*1024 { // 100MB
 		return nil, fmt.Errorf("suspiciously large frame length (%d bytes), possible HTTP/2 misdetection. Header: %x", length, header)
 	}
@@ -435,6 +883,7 @@ func (r *GRPCFrameReader) readRawGRPCFrame() (*GRPCFrame, error) {
 		Length:      length,
 		Data:        data,
 		PacketCount: packetCount,
+		StreamID:    0, // Raw gRPC frames don't have stream IDs
 	}
 
 	Info("Successfully read complete raw gRPC frame",
@@ -458,13 +907,20 @@ func WriteFrame(conn net.Conn, frame *GRPCFrame, isHTTP2 bool, http2PrefaceWritt
 
 // writeHTTP2Frame writes a gRPC frame as an HTTP/2 DATA frame
 func writeHTTP2Frame(conn net.Conn, frame *GRPCFrame, http2PrefaceWritten *bool) error {
-	// Write HTTP/2 connection preface on first write (if we're the client side)
-	// Note: In a proxy, we typically don't write the preface as it's already been sent
-	// But we track it to avoid writing it multiple times
+	// Write HTTP/2 connection preface on first write if needed
+	// The preface is: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" (24 bytes)
 	if !*http2PrefaceWritten {
-		// For now, we assume the preface was already sent by the original connection
-		// In a real implementation, you might need to handle this based on connection direction
+		preface := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+		if _, err := conn.Write(preface); err != nil {
+			errStr := err.Error()
+			if strings.Contains(errStr, "broken pipe") || strings.Contains(errStr, "connection reset") {
+				return io.EOF
+			}
+			return fmt.Errorf("failed to write HTTP/2 connection preface: %w", err)
+		}
 		*http2PrefaceWritten = true
+		Debug("Wrote HTTP/2 connection preface",
+			zap.String("conn", conn.RemoteAddr().String()))
 	}
 
 	// Build gRPC payload: 1 byte compression flag + 4 bytes length + data
@@ -485,9 +941,12 @@ func writeHTTP2Frame(conn net.Conn, frame *GRPCFrame, http2PrefaceWritten *bool)
 	// - Stream ID (31 bits, 4 bytes): stream identifier (R bit cleared)
 	// - Payload: the actual data
 
-	// For simplicity, we use stream ID 1 and no END_STREAM flag
-	// In a real implementation, you'd need to track stream IDs properly
-	streamID := uint32(1)
+	// Use the stream ID from the frame (0 for raw gRPC, actual ID for HTTP/2)
+	streamID := frame.StreamID
+	if streamID == 0 {
+		// Default to stream ID 1 for raw gRPC frames converted to HTTP/2
+		streamID = 1
+	}
 	flags := uint8(0) // No flags set
 
 	h2Header := make([]byte, 9)
@@ -507,12 +966,22 @@ func writeHTTP2Frame(conn net.Conn, frame *GRPCFrame, http2PrefaceWritten *bool)
 
 	// Write HTTP/2 frame header
 	if _, err := conn.Write(h2Header); err != nil {
+		errStr := err.Error()
+		if strings.Contains(errStr, "broken pipe") || strings.Contains(errStr, "connection reset") {
+			// Connection was closed, return EOF-like error
+			return io.EOF
+		}
 		return fmt.Errorf("failed to write HTTP/2 frame header: %w", err)
 	}
 
 	// Write HTTP/2 frame payload (gRPC payload)
 	if len(grpcPayload) > 0 {
 		if _, err := conn.Write(grpcPayload); err != nil {
+			errStr := err.Error()
+			if strings.Contains(errStr, "broken pipe") || strings.Contains(errStr, "connection reset") {
+				// Connection was closed, return EOF-like error
+				return io.EOF
+			}
 			return fmt.Errorf("failed to write HTTP/2 frame payload: %w", err)
 		}
 	}
@@ -983,16 +1452,18 @@ func handleBufferedTCPStream(srcConn net.Conn, dstConn net.Conn, state *ProxySta
 
 		// ReadFrame attempts to read a complete gRPC frame (header + payload)
 		// It returns nil if the frame is incomplete (need more data)
-		frame, err := frameReader.ReadFrame()
+		var frame *GRPCFrame
+		var err error
 
-		// Check if we're in HTTP/2 mode after first read
-		if frameCount == 0 {
-			isHTTP2 = frameReader.IsHTTP2()
-			if isHTTP2 {
-				Info("Detected HTTP/2 mode for this connection direction",
-					zap.String("connID", connID),
-					zap.String("direction", direction))
-			}
+		// ReadFrame with forwarding enabled for HTTP/2 control frames
+		frame, err = frameReader.ReadFrame(dstConn)
+
+		// Check if we detected HTTP/2 after this read
+		if !isHTTP2 && frameReader.IsHTTP2() {
+			isHTTP2 = true
+			Info("Detected HTTP/2 mode for this connection direction",
+				zap.String("connID", connID),
+				zap.String("direction", direction))
 		}
 
 		if err != nil {
@@ -1085,11 +1556,12 @@ func handleBufferedTCPStream(srcConn net.Conn, dstConn net.Conn, state *ProxySta
 			continue
 		}
 
-		// Create a new frame with processed data (preserve compression flag)
+		// Create a new frame with processed data (preserve compression flag and stream ID)
 		processedFrame := &GRPCFrame{
 			Compressed: frame.Compressed,
 			Length:     uint32(len(processedData)),
 			Data:       processedData,
+			StreamID:   frame.StreamID, // Preserve stream ID for HTTP/2
 		}
 
 		Debug("Preparing to write processed frame",
@@ -1102,13 +1574,32 @@ func handleBufferedTCPStream(srcConn net.Conn, dstConn net.Conn, state *ProxySta
 
 		// Send the processed frame (write HTTP/2 frames if in HTTP/2 mode)
 		if err := WriteFrame(dstConn, processedFrame, isHTTP2, &http2PrefaceWritten); err != nil {
-			Error("WriteFrame error",
-				zap.String("connID", connID),
-				zap.String("direction", direction),
-				zap.Int("frameCount", frameCount),
-				zap.Uint32("frameLength", processedFrame.Length),
-				zap.Int("dataSize", len(processedData)),
-				zap.Error(err))
+			// Check if this is a connection closure (EOF or broken pipe)
+			if err == io.EOF {
+				Info("Connection closed while writing frame (EOF)",
+					zap.String("connID", connID),
+					zap.String("direction", direction),
+					zap.Int("frameCount", frameCount),
+					zap.Int("totalFramesProcessed", frameCount))
+			} else {
+				errStr := err.Error()
+				if strings.Contains(errStr, "broken pipe") || strings.Contains(errStr, "connection reset") {
+					Info("Connection closed while writing frame",
+						zap.String("connID", connID),
+						zap.String("direction", direction),
+						zap.Int("frameCount", frameCount),
+						zap.Int("totalFramesProcessed", frameCount),
+						zap.Error(err))
+				} else {
+					Error("WriteFrame error",
+						zap.String("connID", connID),
+						zap.String("direction", direction),
+						zap.Int("frameCount", frameCount),
+						zap.Uint32("frameLength", processedFrame.Length),
+						zap.Int("dataSize", len(processedData)),
+						zap.Error(err))
+				}
+			}
 			return
 		}
 
